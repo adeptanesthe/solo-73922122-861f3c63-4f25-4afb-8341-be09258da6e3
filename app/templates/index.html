@@ -45,7 +45,7 @@
   <div class="two-col">
     <!-- 3. 挂单 -->
     <section class="card">
-      <h2>② 挂单（活动挂单 <span id="active-count">0</span>/<span id="active-limit">12</span>，单笔 ≤ <span id="lot-limit">10</span> 手）</h2>
+      <h2>② 挂单（活动挂单 <span id="active-count">0</span>/<span id="active-limit">200</span>，单笔 ≤ <span id="lot-limit">10</span> 手）</h2>
       <form id="order-form" class="order-form">
         <div class="form-row">
           <label>单据类型
@@ -81,7 +81,7 @@
       <table class="table">
         <thead>
         <tr>
-          <th>#</th><th>类型</th><th>合约腿（每手）</th><th>方向</th>
+          <th>#</th><th>单号</th><th>类型</th><th>合约腿（每手）</th><th>方向</th>
           <th>委托</th><th>已成交</th><th>剩余</th><th>状态</th><th>操作</th>
         </tr>
         </thead>
@@ -93,13 +93,16 @@
     <section class="card">
       <h2>③ 最高保证金成交组合</h2>
       <p class="hint">
-        枚举全部活动挂单从 0 手到剩余手数的成交组合（利用凸性只需检查
-        每单 0/全成交的顶点，共 <b id="combo-count">–</b> 组），取保证金最高的一组。
+        考虑每张活动挂单从 <b>0 手到剩余手数</b> 的全部成交组合：保证金是 6 个
+        线性片的逐点最大，逐片在成交手数盒子上按每单系数符号独立取 0 / 全部剩余，
+        共评估 <b id="eval-count">–</b> 个线性片（与单数无关，计算量随
+        <b id="eval-orders">–</b> 笔活动挂单线性增长），精确取保证金最高的一组
+        （含单号与成交手数）。
       </p>
       <div id="worst-summary" class="worst-summary"></div>
       <table class="table">
         <thead>
-        <tr><th>单据</th><th>合约腿</th><th>成交手数</th><th>该单剩余</th></tr>
+        <tr><th>单据</th><th>单号</th><th>合约腿</th><th>成交手数</th><th>该单剩余</th></tr>
         </thead>
         <tbody id="worst-tbody"></tbody>
       </table>

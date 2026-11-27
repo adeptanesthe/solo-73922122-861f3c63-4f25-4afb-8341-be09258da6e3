@@ -12,24 +12,56 @@
     给定当前净持仓与全部活动挂单，考虑每张单“从 0 手到剩余手数”的任意成交
     手数组合，返回其中的最高保证金及一组达到该值的成交手数。
 
-    保证金 M(x, y) = 100*|x| + 100*|y| - 80*pairs(x, y) 是 (x, y) 上的
-    凸函数（逐段线性，各段斜率在跨越坐标轴与对冲区边界时单调不减，
-    详见 README 的证明）。而各单成交手数 q_i 在区间 [0, remaining_i] 内取值，
-    最终持仓是 q_i 的线性函数，故复合后的保证金在“成交手数盒子”上仍为凸函数。
-    凸函数在（整数）盒子上的最大值必在顶点取得，即每张单要么成交 0 手、
-    要么成交全部剩余手数。因此只需枚举各单 0/全成交的 2^N 种组合
-    （N <= 12，最多 4096 次），即可严格覆盖题目要求的“所有成交组合”的最大值；
-    测试中另用逐手全枚举对小场景做交叉验证。
+线性时间精确算法（活动单数 N 至多 200，计算量 O(N)）：
+    把 (近月, 远月) 平面按象限与对冲区分成 6 个区域，保证金 M 在每个区域内
+    都是线性函数（见 LINEAR_PIECES），且凸性保证 M 在全平面上恰好等于这 6 个
+    线性片的逐点最大值：M(x, y) = max_k L_k(x, y)。
+
+    每张挂单成交 q_i ∈ [0, remaining_i]（整数），最终持仓
+    (x, y) = (near0, far0) + Σ q_i·(Δnear_i, Δfar_i) 是 q 的线性函数，
+    代入任一线性片 L_k 后得到关于 q 的线性函数：
+
+        L_k(x, y) = 常数项 + Σ_i c_{k,i}·q_i,  c_{k,i} = a_k·Δnear_i + b_k·Δfar_i
+
+    线性函数在盒子 ∏[0, remaining_i] 上的最大值在顶点取得，且各维相互独立：
+    c_{k,i} > 0 取 q_i = remaining_i，否则取 q_i = 0。于是每片只需对 N 张单
+    做一次线性扫描即可求出该片在盒子上的最大值与达成手数；再对 6 片取最大，
+    就是 M 在整个盒子（含全部整数格点）上的严格最大值。
+
+    总工作量为 6 次 O(N) 扫描，即 O(N)，随活动单数线性增长；返回的成交手数
+    与顶点枚举同构（每张单要么 0 手、要么全部剩余手数）。测试中另用
+    ``worst_case_bruteforce`` 对随机小场景做逐手全枚举交叉验证。
 """
 
 from __future__ import annotations
 
-from typing import Iterable, Sequence
+from typing import Sequence
 
 #: 每手单边保证金（元）
 MARGIN_PER_LOT = 100
 #: 每对反向跨期持仓的减收金额（元）
 SPREAD_DISCOUNT_PER_PAIR = 80
+
+#: 保证金函数的 6 个线性片：(片名称, 近月系数 a, 远月系数 b)。
+#:
+#: 按 (x, y) = (近月净持仓, 远月净持仓) 所在区域划分：
+#:   1. 双多 x>=0, y>=0：                M = 100x + 100y
+#:   2. 双空 x<=0, y<=0：                M = -100x - 100y
+#:   3. 近多远空、对冲区 0<=x<=-y：      M = -20x + 100y（y 为负）
+#:   4. 近多远空、远月净空主导 -y<=x：   M = 100x - 20y
+#:   5. 近空远多、对冲区 0<=y<=-x：      M = 100x - 20y（x 为负）
+#:   6. 近空远多、近月净空主导 -x<=y：   M = -20x + 100y
+#:
+#: 凸性保证 M(x, y) 在全平面等于这 6 个线性函数的逐点最大值（边界上相邻片
+#: 取值相等），因此逐片求盒子最大值再取最大，即得全局精确最大值。
+LINEAR_PIECES: tuple[tuple[str, int, int], ...] = (
+    ("both_long", 100, 100),       # x >= 0, y >= 0
+    ("both_short", -100, -100),    # x <= 0, y <= 0
+    ("near_long_hedged", -20, 100),    # x >= 0 >= y, x <= -y
+    ("far_short_dominant", 100, -20),  # x >= 0 >= y, -y <= x
+    ("near_short_hedged", 100, -20),   # y >= 0 >= x, y <= -x
+    ("near_short_dominant", -20, 100),  # y >= 0 >= x, -x <= y
+)
 
 
 def spread_pairs(near: int, far: int) -> int:
@@ -70,7 +102,7 @@ def worst_case(
     far0: int,
     orders: Sequence[dict],
 ) -> dict:
-    """枚举各活动挂单的顶点成交组合，求最高保证金。
+    """线性时间精确求最高保证金（6 次线性扫描，复杂度 O(N)）。
 
     返回 dict::
 
@@ -80,10 +112,12 @@ def worst_case(
           "near_position": int,         # 该组合下的近月净持仓
           "far_position": int,          # 该组合下的远月净持仓
           "pairs": int,                 # 该组合下的对冲配对数
-          "combinations": int,          # 枚举的组合数（= 2^活动单数）
+          "evaluations": int,           # 评估的线性片数（固定 6，与单数无关）
+          "active_orders": int,         # 参与试算的活动挂单数
         }
 
-    若没有活动挂单，fills 为空，结果就是当前持仓的保证金。
+    每张单的成交手数只会取 0 或其剩余手数（盒子顶点）；没有活动挂单时
+    fills 为空，结果就是当前持仓的保证金。
     """
     n = len(orders)
     best = {
@@ -92,15 +126,23 @@ def worst_case(
         "near_position": near0,
         "far_position": far0,
         "pairs": spread_pairs(near0, far0),
-        "combinations": 1 << n,
+        "evaluations": len(LINEAR_PIECES),
+        "active_orders": n,
     }
 
-    # mask 的第 i 位为 1 表示第 i 张单全部成交，为 0 表示不成交（顶点枚举）
-    for mask in range(1 << n):
-        quantities = [
-            orders[i]["remaining"] if (mask >> i) & 1 else 0 for i in range(n)
-        ]
-        near, far = apply_fills(near0, far0, orders, quantities)
+    # 对每个线性片 L(x, y) = a*x + b*y，代入持仓关于成交手数的线性式后，
+    # 第 i 张单每手的系数为 c_i = a*Δnear_i + b*Δfar_i；c_i > 0 时全成交
+    # 才能最大化该片，否则不成交。各维独立，一次扫描即可。
+    for _name, a_coef, b_coef in LINEAR_PIECES:
+        near, far = near0, far0
+        quantities = [0] * n
+        for i, order in enumerate(orders):
+            coefficient = a_coef * order["near_delta"] + b_coef * order["far_delta"]
+            if coefficient > 0:
+                qty = order["remaining"]
+                quantities[i] = qty
+                near += order["near_delta"] * qty
+                far += order["far_delta"] * qty
         value = margin_requirement(near, far)
         if value > best["max_margin"]:
             best.update(
@@ -110,6 +152,10 @@ def worst_case(
                 far_position=far,
                 pairs=spread_pairs(near, far),
             )
+
+    # 防御性自检：6 片逐点最大必然等于真实保证金公式的结果
+    check_near, check_far = apply_fills(near0, far0, orders, best["fills"])
+    assert margin_requirement(check_near, check_far) == best["max_margin"]
     return best
 
 
@@ -131,6 +177,7 @@ def worst_case_bruteforce(
         "far_position": far0,
         "pairs": spread_pairs(near0, far0),
         "combinations": 0,
+        "active_orders": n,
     }
 
     def enumerate_recursive(index: int) -> None:

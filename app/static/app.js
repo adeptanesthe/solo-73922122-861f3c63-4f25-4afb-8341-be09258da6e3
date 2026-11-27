@@ -61,13 +61,14 @@ function render() {
   $("#active-count").textContent = active.length;
   $("#active-limit").textContent = state.limits.max_active_orders;
   $("#lot-limit").textContent = state.limits.max_lots_per_order;
-  $("#combo-count").textContent = fmt(state.worst_meta.combinations);
+  $("#eval-count").textContent = fmt(state.worst_meta.evaluations);
+  $("#eval-orders").textContent = state.worst_meta.active_orders;
 
   // 单据表
   const tbody = $("#orders-tbody");
   tbody.innerHTML = "";
   if (state.orders.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="9" class="hint">暂无单据，先在上方挂单。</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="hint">暂无单据，先在上方挂单。</td></tr>';
   }
   for (const o of state.orders) {
     const tr = document.createElement("tr");
@@ -82,6 +83,7 @@ function render() {
         : '<span class="hint">—</span>';
     tr.innerHTML = `
       <td>#${o.seq}</td>
+      <td class="mono">${o.id}</td>
       <td>${KIND_CN[o.kind]}${o.kind === "spread" ? "（同步）" : ""}</td>
       <td>${o.legs_text}</td>
       <td>${DIR_CN[o.direction]}</td>
@@ -98,7 +100,7 @@ function render() {
   const over = state.max_margin > state.cash;
   $("#worst-summary").innerHTML = `
     <span>最高保证金：<b class="${over ? "over-limit" : ""}">${fmt(state.max_margin)} 元</b></span>
-    <span>组合数（顶点枚举）：<b>${fmt(meta.combinations)}</b></span>
+    <span>线性片评估数：<b>${fmt(meta.evaluations)}</b>（活动挂单 <b>${meta.active_orders}</b> 笔，O(N) 求解）</span>
     <span>达成时近月净持仓：<b>${signed(meta.near_position)} 手</b></span>
     <span>达成时远月净持仓：<b>${signed(meta.far_position)} 手</b></span>
     <span>对冲配对：<b>${meta.pairs} 对（每对减 80 元）</b></span>
@@ -111,6 +113,7 @@ function render() {
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td>#${f.seq}（${KIND_CN[f.kind]}）</td>
+      <td class="mono">${f.order_id}</td>
       <td>${f.legs_text}</td>
       <td class="num">${f.fill_lots}</td>
       <td class="num">${f.remaining}</td>`;
@@ -224,6 +227,7 @@ function showTrialModal(trial, rejected, errorText) {
     .map(
       (f) => `<tr>
         <td>${f.is_candidate ? "本次试挂单" : "活动挂单"}${f.seq ? " #" + f.seq : ""}</td>
+        <td class="mono">${f.order_id}</td>
         <td>${f.legs_text}</td>
         <td class="num">${f.fill_lots}</td>
         <td class="num">${f.remaining}</td>
@@ -233,18 +237,20 @@ function showTrialModal(trial, rejected, errorText) {
   $("#trial-body").innerHTML = `
     ${head}
     <dl class="kv">
+      <dt>试挂快照时点</dt><dd>${trial.as_of}（账面版本 #${trial.book_version}）</dd>
       <dt>账户资金</dt><dd>${fmt(trial.cash)} 元</dd>
       <dt>试算最高保证金</dt><dd class="${trial.accepted ? "" : "over-limit"}">${fmt(trial.projected_max_margin)} 元</dd>
       <dt>当前持仓保证金</dt><dd>${fmt(trial.projected_current_margin)} 元</dd>
       <dt>资金缺口</dt><dd class="${trial.shortfall > 0 ? "over-limit" : ""}">${fmt(trial.shortfall)} 元</dd>
       <dt>达成时近月 / 远月净持仓</dt><dd>${signed(trial.projected_near)} / ${signed(trial.projected_far)} 手</dd>
-      <dt>对冲配对 / 枚举组合数</dt><dd>${trial.projected_pairs} 对 / ${fmt(trial.combinations)} 组</dd>
+      <dt>对冲配对 / 线性片评估数</dt><dd>${trial.projected_pairs} 对 / ${fmt(trial.evaluations)} 片（含试挂单共 ${trial.active_orders} 笔）</dd>
     </dl>
-    <h3>达到最高保证金的一组成交手数</h3>
+    <h3>达到最高保证金的一组单号与成交手数</h3>
     <table class="table">
-      <thead><tr><th>单据</th><th>合约腿</th><th>成交手数</th><th>剩余手数</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="4" class="hint">该组合下没有单据需要成交。</td></tr>'}</tbody>
-    </table>`;
+      <thead><tr><th>单据</th><th>单号</th><th>合约腿</th><th>成交手数</th><th>剩余手数</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5" class="hint">该组合下没有单据需要成交（全部不成交即达到上限）。</td></tr>'}</tbody>
+    </table>
+    <p class="hint">试挂只代表快照时点的账面；求解期间其他页面的成交 / 撤单可能已入账，正式挂单以入账时账面重新判断。</p>`;
   $("#trial-modal").classList.remove("hidden");
 }
 $("#trial-close").addEventListener("click", () => $("#trial-modal").classList.add("hidden"));

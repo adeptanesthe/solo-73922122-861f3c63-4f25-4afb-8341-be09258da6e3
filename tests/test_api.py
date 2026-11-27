@@ -1,4 +1,6 @@
-"""Flask API 端到端测试：挂单、拒单试算、成交、撤单、上限重算与约束。"""
+"""Flask API 端到端测试：挂单、拒单试算、成交、撤单、上限重算、200 笔上限与并发语义。"""
+
+import threading
 
 import pytest
 
@@ -32,6 +34,11 @@ def test_initial_state(client):
     assert data["current_margin"] == 220
     assert data["max_margin"] == 220
     assert data["orders"] == []
+    assert data["limits"]["max_active_orders"] == 200
+    assert data["limits"]["max_lots_per_order"] == 10
+    assert data["book_version"] == 1
+    assert data["worst_meta"]["evaluations"] == 6
+    assert data["worst_meta"]["active_orders"] == 0
 
 
 def test_place_single_order_and_worst_case(client):
@@ -45,8 +52,13 @@ def test_place_single_order_and_worst_case(client):
     order = snap["orders"][0]
     assert order["remaining"] == 3 and order["status"] == "active"
     assert snap["max_margin"] == 520
-    assert snap["worst_fills"][0]["fill_lots"] == 3
-    assert snap["worst_meta"]["combinations"] == 2
+    # 账面与回执都列出单号和成交手数
+    row = snap["worst_fills"][0]
+    assert row["fill_lots"] == 3
+    assert row["order_id"] == order["id"]
+    assert snap["worst_meta"]["evaluations"] == 6
+    assert snap["worst_meta"]["active_orders"] == 1
+    assert snap["book_version"] == 2
 
 
 def test_spread_order_legs(client):
@@ -74,14 +86,19 @@ def test_reject_order_when_over_cash_keeps_state_unchanged(client):
     assert trial["accepted"] is False
     assert trial["projected_max_margin"] == 1000
     assert trial["shortfall"] == 700
-    assert any(f["is_candidate"] for f in trial["fills"])
+    candidate_rows = [f for f in trial["fills"] if f["is_candidate"]]
+    assert len(candidate_rows) == 1
+    # 回执含单号（试挂单占位 id）与成交手数
+    assert candidate_rows[0]["order_id"] == "trial"
+    assert candidate_rows[0]["fill_lots"] == 10
 
     after = client.get("/api/state").get_json()
-    # 原持仓和挂单照旧
+    # 原持仓和挂单照旧，账面版本不变
     assert after["orders"] == before["orders"]
     assert after["near_position"] == before["near_position"] == 0
     assert after["far_position"] == before["far_position"] == 0
     assert after["cash"] == before["cash"] == 300
+    assert after["book_version"] == before["book_version"]
     # 拒单事件写入日志
     assert any("拒单" in line for line in after["logs"])
 
@@ -95,9 +112,14 @@ def test_trial_does_not_mutate_state(client):
     assert resp.status_code == 200
     trial = resp.get_json()["trial"]
     assert trial["accepted"] is False
+    # 回执带快照时点与账面版本
+    assert trial["book_version"] == before["book_version"]
+    assert isinstance(trial["as_of"], str) and trial["as_of"].endswith("Z")
+    assert trial["active_orders"] == 1
     after = client.get("/api/state").get_json()
     assert after["orders"] == before["orders"]
     assert after["max_margin"] == before["max_margin"] == 0
+    assert after["book_version"] == before["book_version"]
 
 
 def test_trial_accepted_preview(client):
@@ -108,6 +130,89 @@ def test_trial_accepted_preview(client):
     trial = resp.get_json()["trial"]
     assert trial["accepted"] is True
     assert trial["shortfall"] == 0
+
+
+def test_trial_uses_point_in_time_snapshot(client):
+    """试挂求解期间其他页面的成交可以先入账，试挂仍反映快照时点账面。"""
+    setup(client, cash=5000, near=0, far=0)
+    # 先挂一张近月买 5 手
+    oid = post(client, "/api/orders", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 5,
+    }).get_json()["snapshot"]["orders"][0]["id"]
+    version_before = client.get("/api/state").get_json()["book_version"]
+
+    store = client.application.extensions["order_store"]
+    captured = {}
+    original = store._build_trial_result
+
+    def slow_build(cash, near, far, active_orders, candidate, book_version, as_of):
+        # 模拟试挂求解耗时：期间让另一线程把成交入账
+        barrier.wait()
+        result = original(cash, near, far, active_orders, candidate, book_version, as_of)
+        captured["snapshot_version"] = book_version
+        captured["snapshot_near"] = near
+        captured["snapshot_remaining"] = active_orders[0]["remaining"]
+        return result
+
+    barrier = threading.Barrier(2)
+    store._build_trial_result = slow_build
+
+    trial_resp = {}
+
+    def run_trial():
+        trial_resp["body"] = post(client, "/api/orders/trial", {
+            "kind": "single", "leg": "far", "direction": "buy", "lots": 2,
+        }).get_json()["trial"]
+
+    t = threading.Thread(target=run_trial)
+    t.start()
+    barrier.wait()  # 试挂已抓到快照、正在求解
+    # 求解期间入账一笔成交（另一页面操作）
+    fill_snap = post(client, f"/api/orders/{oid}/fill", {"lots": 3}).get_json()
+    t.join()
+
+    trial = trial_resp["body"]
+    # 试挂基于快照时点：版本号是成交前的，活动单剩余仍为 5
+    assert trial["book_version"] == version_before
+    assert captured["snapshot_version"] == version_before
+    assert captured["snapshot_near"] == 0
+    assert captured["snapshot_remaining"] == 5
+    # 成交确实已入账：账面版本推进、近月持仓 +3
+    assert fill_snap["book_version"] == version_before + 1
+    assert fill_snap["near_position"] == 3
+    # 试挂结果基于旧快照（近月 0、原单剩余 5）：两张单全成交 => 5/2 => 700
+    assert trial["projected_max_margin"] == 700
+    assert trial["projected_near"] == 5 and trial["projected_far"] == 2
+    fill_by_id = {f["order_id"]: f["fill_lots"] for f in trial["fills"]}
+    assert fill_by_id[oid] == 5
+    assert fill_by_id["trial"] == 2
+    # 正式账面已推进到新版本，与试挂快照版本不同
+    assert client.get("/api/state").get_json()["book_version"] == version_before + 1
+
+
+def test_formal_order_judges_book_at_posting_time(client):
+    """正式挂单按入账时账面判断：试挂通过后资金被其他成交占用，挂单仍可能被拒。"""
+    setup(client, cash=600, near=0, far=0)
+    # 先挂一张近月买 5 手（上限 500 <= 600，通过）
+    oid = post(client, "/api/orders", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 5,
+    }).get_json()["snapshot"]["orders"][0]["id"]
+    # 试挂另一张近月买 2 手：快照上限 700 > 600，本就超资金
+    trial = post(client, "/api/orders/trial", {
+        "kind": "single", "leg": "near", "direction": "buy", "lots": 2,
+    }).get_json()["trial"]
+    assert trial["accepted"] is False
+
+    # 入账成交让当前保证金上升后，正式挂单按入账时账面拒单，持仓委托不变
+    post(client, f"/api/orders/{oid}/fill", {"lots": 5})
+    before = client.get("/api/state").get_json()
+    resp = post(client, "/api/orders", {
+        "kind": "single", "leg": "far", "direction": "buy", "lots": 2,
+    })
+    assert resp.status_code == 422
+    after = client.get("/api/state").get_json()
+    assert len(after["orders"]) == len(before["orders"]) == 1
+    assert after["book_version"] == before["book_version"]
 
 
 def test_fill_single_updates_position_and_remaining(client):
@@ -208,12 +313,14 @@ def test_order_constraints(client):
         "kind": "single", "leg": "near", "direction": "buy", "lots": 1.5,
     }).status_code == 400
 
-    # 挂满 12 笔后第 13 笔被拒
+    # 挂满 200 笔后第 201 笔被拒
     for i in range(MAX_ACTIVE_ORDERS):
         ok = post(client, "/api/orders", {
             "kind": "single", "leg": "near", "direction": "buy", "lots": 1,
         })
         assert ok.status_code == 200
+    snap = client.get("/api/state").get_json()
+    assert len([o for o in snap["orders"] if o["status"] == "active"]) == 200
     overflow = post(client, "/api/orders", {
         "kind": "single", "leg": "near", "direction": "buy", "lots": 1,
     })
@@ -221,7 +328,7 @@ def test_order_constraints(client):
     assert "上限" in overflow.get_json()["error"]
 
     # 成交一笔释放名额后可再挂
-    first_id = client.get("/api/state").get_json()["orders"][0]["id"]
+    first_id = snap["orders"][0]["id"]
     post(client, f"/api/orders/{first_id}/fill", {"lots": 1})
     again = post(client, "/api/orders", {
         "kind": "single", "leg": "near", "direction": "buy", "lots": 1,
@@ -243,6 +350,7 @@ def test_setup_validation_and_reset(client):
     # -3/+3 完全配对：600 - 240 = 360，期初已超资金 -> 页面可见缺口
     assert snap["current_margin"] == 360
     assert snap["headroom"] == 100 - 360
+    assert snap["book_version"] == 1
 
 
 def test_index_page_renders(client):
@@ -277,3 +385,68 @@ def test_full_workflow_invariant_margin_never_exceeds_cash_after_accept(client):
     snap = client.get("/api/state").get_json()
     assert snap["current_margin"] <= snap["cash"]
     assert snap["max_margin"] == snap["current_margin"]
+
+
+def test_concurrent_mixed_operations_keep_state_consistent(client):
+    """并发试挂 / 挂单 / 成交 / 撤单：不出现异常，账面恒等式始终成立。"""
+    setup(client, cash=10_000_000, near=0, far=0)
+    errors = []
+
+    def worker(kind):
+        try:
+            for i in range(40):
+                if kind == "trial":
+                    r = post(client, "/api/orders/trial", {
+                        "kind": "single", "leg": "near", "direction": "buy", "lots": 3,
+                    })
+                    assert r.status_code == 200
+                elif kind == "place":
+                    post(client, "/api/orders", {
+                        "kind": "spread", "direction": "buy" if i % 2 else "sell",
+                        "lots": (i % 10) + 1,
+                    })
+                else:
+                    snap = client.get("/api/state").get_json()
+                    active = [o for o in snap["orders"] if o["status"] == "active"]
+                    if not active:
+                        continue
+                    order = active[i % len(active)]
+                    if kind == "fill":
+                        post(client, f"/api/orders/{order['id']}/fill",
+                             {"lots": min(1, order["remaining"])})
+                    else:
+                        post(client, f"/api/orders/{order['id']}/cancel")
+                # 每步后账面必须自洽
+                snap = client.get("/api/state").get_json()
+                assert snap["max_margin"] >= snap["current_margin"]
+                assert len([
+                    o for o in snap["orders"] if o["status"] == "active"
+                ]) <= MAX_ACTIVE_ORDERS
+        except Exception as exc:  # noqa: BLE001 - 测试线程需要收集所有错误
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(kind,))
+        for kind in ("trial", "place", "fill", "cancel")
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+
+    # 最终账面：按各单成交手数重算的持仓/保证金与页面一致
+    snap = client.get("/api/state").get_json()
+    near = far = 0
+    for o in snap["orders"]:
+        sign = 1 if o["direction"] == "buy" else -1
+        if o["kind"] == "spread":
+            near += sign * o["filled"]
+            far -= sign * o["filled"]
+        elif o["leg"] == "near":
+            near += sign * o["filled"]
+        else:
+            far += sign * o["filled"]
+    assert near == snap["near_position"]
+    assert far == snap["far_position"]
+    assert snap["book_version"] >= 1
